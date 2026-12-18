@@ -136,6 +136,52 @@ git config --global hook.tmexclude.command "/no/such/git-tmexclude --hook || tru
 git checkout -q -b other 2>/dev/null || { print "NG: a missing hook executable made checkout fail"; ((fails++)) }
 PATH=/usr/bin:/bin $HERE/git-tmexclude.py --install 2>/dev/null && { print "NG: install without git-tmexclude on PATH succeeded"; ((fails++)) }
 
+print -- "--- a run after keep changed brings exclusions in line"
+settle
+excluded() { [[ -n $(xattr -s -p com.apple.metadata:com_apple_backup_excludeItem $1 2>/dev/null) ]] }
+: > tracked.bin && git add tracked.bin && tmutil addexclusion tracked.bin  # set by hand on a tracked file
+ln tracked.bin tracked-link.log         # an ignored name for that same inode: the run must not take the mark off
+tmutil addexclusion config              # by hand, on a directory git lists only because master.key in it is ignored
+tmutil addexclusion hl/debug.log        # a hard link to a kept .env: the mark comes off (through .env.shared)
+: > new.log                                                               # ignored, not marked yet
+git config tmexclude.keep app.log --add
+git config tmexclude.keep node_modules/a/x --add
+git config tmexclude.keep sub --add
+git tmexclude --add-only -q   # what the hook runs: it only adds
+excluded app.log || { print "NG: the hook's run took an exclusion off"; ((fails++)) }
+excluded new.log || { print "NG: the hook's run did not exclude new.log"; ((fails++)) }
+tmutil removeexclusion new.log
+out=$(git tmexclude -n | sed "s|$T/r/||" | sort)
+# node_modules was excluded whole; now it holds a kept path, so it is included and split (x is all it has)
+exp=$(printf '%s\n' 'exclude new.log' 'include app.log' 'include hl/.env.shared' 'include node_modules' 'include sub/out.bin' | sort)
+[[ $out == $exp ]] || { print "NG: -n planned:\n$out"; ((fails++)) }
+excluded app.log || { print "NG: -n changed something"; ((fails++)) }
+git tmexclude -q
+for f in app.log sub/out.bin node_modules node_modules/a node_modules/a/x; do
+  excluded $f && { print "NG: the run left $f excluded"; ((fails++)) }
+done
+excluded new.log || { print "NG: the run did not exclude new.log"; ((fails++)) }
+excluded tracked.bin || { print "NG: the run removed an exclusion set by hand on a tracked file"; ((fails++)) }
+excluded config || { print "NG: the run removed an exclusion set by hand on a directory git does not ignore"; ((fails++)) }
+excluded hl/.env.shared && { print "NG: the run left a kept .env excluded through its hard link"; ((fails++)) }
+excluded src/a.log || { print "NG: the run removed an exclusion the rules still want"; ((fails++)) }
+out=$(git tmexclude); [[ -z $out ]] || { print "NG: second run did: $out"; ((fails++)) }
+print -- "--- a directory split by keep, then excluded whole when keep goes"
+mkdir bld && : > bld/k && : > bld/out && print bld/ >> .gitignore
+git config tmexclude.keep bld/k --add
+git tmexclude -q 2>/dev/null
+excluded bld/out && ! excluded bld || { print "NG: bld was not split around bld/k"; ((fails++)) }
+git config --unset tmexclude.keep '^bld/k$'
+out=$(git tmexclude -n 2>/dev/null | sed "s|$T/r/||" | sort)
+[[ $out == $'exclude bld\ninclude bld/out' ]] || { print "NG: after keep went, planned:\n$out"; ((fails++)) }
+git tmexclude -q 2>/dev/null
+excluded bld && ! excluded bld/out || { print "NG: bld/out kept its own exclusion inside excluded bld"; ((fails++)) }
+print -- "--- keep on a tree deeper than the path limit"
+git config tmexclude.keep deep --add
+err=$(git tmexclude -q 2>&1 >/dev/null | grep deep)
+[[ -z $err ]] || { print "NG: deep tree: $err"; ((fails++)) }
+excluded deep && { print "NG: kept deep stayed excluded"; ((fails++)) }
+
 chmod 755 $T/r/locked/inner; cd / && rm -r $T
 (( fails )) && { print "$fails failures"; exit 1 }
 print "all ok"

@@ -13,8 +13,9 @@ other copy. `git tmexclude` excludes the first kind and leaves the second alone.
 
 ## Setup
 
-**Nothing is protected until you say so, and exclusions stay after you change your mind.** Write
-`keep` before anything else, then look before you exclude.
+**Nothing is protected until you say so.** Write `keep` before anything else, then look before you
+exclude. A `keep` added later takes effect on what is already excluded the next time you run
+`git tmexclude` yourself (the hook only adds).
 
 1. Install:
 
@@ -77,8 +78,8 @@ other copy. `git tmexclude` excludes the first kind and leaves the second alone.
 ## Usage
 
 ```sh
-git tmexclude              # this repository
-git tmexclude -n           # show what would be excluded, change nothing
+git tmexclude              # bring this repository in line with .gitignore and keep
+git tmexclude -n           # show what would change ("exclude PATH" / "include PATH"), change nothing
 git tmexclude --all [DIR]  # every repository under DIR (default ~/Developer)
 git tmexclude --install    # add the hook
 git tmexclude --uninstall  # remove the hook
@@ -125,13 +126,33 @@ The exclusion is the same extended attribute `tmutil addexclusion` writes
 during a backup can take several seconds per item. It is sticky — it moves with the file — and
 `tmutil isexcluded` reports it. Symbolic links are not followed.
 
-To undo one: `tmutil removeexclusion PATH`. Adding a name to `keep` does not remove exclusions
-already set — undo those by hand.
-
 The hook uses git's config-based hooks (`hook.<name>.event` / `hook.<name>.command`, git 2.54), so it
 runs alongside a repository's own hooks — husky or a `core.hooksPath` — instead of replacing them.
 It returns at once and does the work in the background; failures go to
 `~/Library/Logs/git-tmexclude.log`.
+
+## After changing `keep`
+
+The hook only adds exclusions: it looks at what is not excluded yet, so it stays quick. A name added
+to `keep` therefore does not free what is already excluded until you run it yourself:
+
+```sh
+git tmexclude --all -n   # read what would change
+git tmexclude --all
+```
+
+Run by hand, `git tmexclude` makes the plan from the rules alone, as if nothing were excluded yet,
+and brings what git ignores in line with it: it excludes what the plan names and takes the exclusion
+off everything else git ignores — a file `keep` now protects, or a directory excluded whole that now
+holds one (it is then split, as above), or a file inside a directory that is now excluded whole. It
+looks inside directories it has already excluded, so it is slower than the hook.
+
+It never touches a path git does not ignore, so an exclusion you set by hand with `tmutil` on a
+tracked file stays — with one exception: a hard link. The exclusion belongs to the file, not the name, so
+when an ignored name of a file is protected by `keep`, its exclusion comes off for every name of it;
+what `keep` names is backed up first. An ignored hard link that `keep` does not name keeps its
+exclusion. The flip side: when you take a line out of `.gitignore`, what it excluded stays
+excluded — undo that by hand with `tmutil removeexclusion PATH`.
 
 ## Requirements
 
