@@ -8,10 +8,11 @@
   git tmexclude --uninstall  remove those hooks
 
 Things git does not have and you cannot recreate, like keys and .env files, are protected by
-listing them in git config as tmexclude.keep. Add as many as you like, in ~/.gitconfig or per repository:
-  a name     (e.g. .claude, *.key)     anything with that name, anywhere, is never excluded (nor its contents)
-  with a /   (e.g. .claude/worktrees)  that path and its contents are never excluded
-A directory that contains something matching keep is not excluded as a whole; only the parts without it are.
+listing them in git config as tmexclude.keep. Add as many as you like, in ~/.gitconfig or per repository.
+A keep is read like a negated .gitignore line (!pattern): .env* matches at any depth, /.claude and
+apps/*/.env from the top of the repository. And as in git, it cannot bring back something inside a
+directory that is ignored as a whole: it applies to what .gitignore matches (a node_modules, a build/,
+an ignored .env), not to what is inside it, another repository in it included.
 The mark is the same one tmutil addexclusion sets (the xattr is written directly).
 The hook only adds exclusions (it is quick). After editing keep, run git tmexclude (or --all) to take
 off the ones the rules no longer want; only paths git ignores are touched.
@@ -29,7 +30,9 @@ import stat
 import subprocess
 import sys
 from datetime import datetime
-from fnmatch import fnmatchcase
+import fnmatch
+import functools
+import re
 
 KEY = b"com.apple.metadata:com_apple_backup_excludeItem"
 # Exactly what tmutil addexclusion writes: a binary plist of the string "com.apple.backupd".
@@ -179,13 +182,14 @@ class GitError(Exception):
     pass
 
 
-def git(*args, cwd=None, absent=()):
+def git(*args, cwd=None, absent=(), input=None):
     """Run git and return its stdout. Return None if the exit code is in absent (an expected
     outcome such as "no value"); raise GitError on any other failure.
     --no-optional-locks: the hook runs in the background, so do not take the index lock and get in
     the way of the git command in the foreground."""
     cmd = [GIT, "--no-optional-locks"] + (["-C", cwd] if cwd else []) + list(args)
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       input=os.fsencode(input) if input is not None else None)
     if r.returncode == 0:
         return os.fsdecode(r.stdout)
     if r.returncode in absent:
@@ -212,58 +216,66 @@ def toplevel(d):
     return out[:-1] if out.endswith("\n") else out or None  # strip only the final newline (paths may contain newlines)
 
 
-# ---- keep matching. Patterns are matched per /-separated component (* does not cross /)
+# ---- keep matching, as .gitignore reads a pattern: per /-separated component (* does not cross /);
+# without a / (other than a trailing one) at any depth, with one from the top; ** for any number of
+# components; a trailing / for directories only.
 
-def _parts(k):
-    return k.strip("/").split("/")
+def _parse(k):
+    """(components, directories only)."""
+    dir_only = k.endswith("/")
+    k = k.rstrip("/")
+    anchored = "/" in k
+    kp = [p for p in k.lstrip("/").split("/")]
+    return (kp if anchored else ["**"] + kp), dir_only
 
 
-def covered(rel, keep):
+@functools.lru_cache(maxsize=1024)
+def _glob(pat, fold):
+    # case-insensitive by the regex, not by lowercasing the pattern, so a range like [A-z] keeps its meaning
+    return re.compile(fnmatch.translate(pat), re.IGNORECASE if fold else 0).match
+
+
+def _fn(name, pat, fold):
+    return _glob(pat, fold)(name) is not None
+
+
+def _match(parts, kp, fold):
+    """Whether the components match the pattern's, ** standing for any number of them."""
+    @functools.lru_cache(maxsize=None)
+    def m(i, j):  # parts[i:] against kp[j:]; memoized, so several ** do not backtrack over the same states
+        if j == len(kp):
+            return i == len(parts)
+        if kp[j] == "**":
+            if j == len(kp) - 1:
+                return i < len(parts)  # a trailing /** matches what is inside, not the directory itself
+            return any(m(k, j + 1) for k in range(i, len(parts) + 1))
+        return i < len(parts) and _fn(parts[i], kp[j], fold) and m(i + 1, j + 1)
+    return m(0, 0)
+
+
+def read_keep(top):
+    """The keep patterns of a worktree, parsed. Matched without regard to case where git does so too
+    (core.ignoreCase, set on the usual case-insensitive macOS volume)."""
+    keep = lines(git("config", "--get-all", "tmexclude.keep", cwd=top, absent=(1,)))
+    fold = (git("config", "--type=bool", "core.ignoreCase", cwd=top, absent=(1,)) or "").strip() == "true"
+    return [_parse(k) for k in keep], fold
+
+
+def covered(rel, keep, is_dir):
     """rel or one of its ancestors matches keep (so rel is protected as a whole)."""
+    pats, fold = keep
     parts = rel.split("/")
-    for k in keep:
-        kp = _parts(k)
-        if len(kp) == 1:
-            if any(fnmatchcase(p, kp[0]) for p in parts):
+    for kp, dir_only in pats:
+        if len(kp) == 2 and kp[0] == "**" and kp[1] != "**":
+            # a pattern without a /: some component matches it (the last one only if it is a directory, for name/)
+            if any(_fn(p, kp[1], fold) for p in (parts[:-1] if dir_only and not is_dir else parts)):
                 return True
-        elif len(parts) >= len(kp) and all(fnmatchcase(a, b) for a, b in zip(parts, kp)):
-            return True
-    return False
-
-
-def path_keep_below(rel, keep):
-    """Some keep pattern containing / points below rel (e.g. apps/api for apps/*/.env)."""
-    parts = rel.split("/")
-    return any(len(kp) > len(parts) and all(fnmatchcase(a, b) for a, b in zip(parts, kp))
-               for kp in (_parts(k) for k in keep if "/" in k.strip("/")))
-
-
-def _marked_at(dirfd, name):
-    """Whether name inside dirfd is marked (checked by fd so deep paths do not hit the path length limit)."""
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
-    except OSError:
-        return False
-    try:
-        return _libc.fgetxattr(fd, KEY, None, 0, 0, 0) >= 0
-    finally:
-        os.close(fd)
-
-
-def must_look_inside(path, names, resync=False):
-    """Whether directory path contains something matching a name-only keep pattern, or another worktree (.git).
-    Uses fnmatchcase like the keep matching (find -name reads things like [^...] differently).
-    os.fwalk follows directory fds, so it can walk deeper than PATH_MAX.
-    Subtrees that are already marked are skipped, unless resync (keep may have changed since they were marked).
-    An unreadable place might hold something to protect, so raise OSError (do not exclude it whole)."""
-    def fail(e):
-        raise e
-    for _, subdirs, files, dirfd in os.fwalk(path, onerror=fail):
-        for n in subdirs + files:
-            if n == ".git" or any(fnmatchcase(n, k) for k in names):
+            continue
+        for n in range(1, len(parts) + 1):
+            if dir_only and n == len(parts) and not is_dir:
+                continue  # ancestors are directories; rel itself must be one
+            if _match(parts[:n], kp, fold):
                 return True
-        if not resync:
-            subdirs[:] = [n for n in subdirs if not _marked_at(dirfd, n)]
     return False
 
 
@@ -277,58 +289,30 @@ def _under(rel, places):
     return any(rel == p or rel.startswith(p + "/") for p in places)
 
 
-def plan(top, rel, keep, names, out, resync=False):
-    """Add the plan for excluding rel to out. A directory containing a keep match or another worktree is not
-    excluded whole; descend into it and exclude only the parts without one. Anything already marked is skipped
-    (a directory is walked only the first time it is seen), unless resync: then the plan is made from the rules
-    alone, as if nothing were marked."""
-    if covered(rel, keep):
-        return
+def plan(top, rel, keep, out, resync=False):
+    """Add rel (something .gitignore matches) to the plan, unless keep protects it. As in git, what is inside
+    an ignored directory goes with it, another repository in it included: keep is the only exception.
+    Anything already marked is skipped, unless resync: then the plan is made from the rules alone, as if
+    nothing were marked."""
     path = os.path.join(top, rel)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return  # gone
+    except OSError as e:
+        problems.append(f"{path}: not excluded: {e}")
+        unplanned.append(rel)
+        return
+    if covered(rel, keep, stat.S_ISDIR(st.st_mode)):
+        return
     if not resync and marked(path):
         return
-    if os.path.islink(path):
-        try:
-            nlink = os.lstat(path).st_nlink
-        except OSError:
-            return  # gone
-        if nlink > 1:  # a link can be hard-linked too (ln -P); the mark would go on every name of it
-            notes.append(f"{path}: not excluded, it is a hard link ({nlink} names)")
-            return
-        out.append(rel)  # mark the link itself (do not follow it)
+    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+        # hard link (a symbolic link can be one too, ln -P). The mark goes on the inode, so its other names
+        # (maybe a .env to keep) would be excluded too
+        notes.append(f"{path}: not excluded, it is a hard link ({st.st_nlink} names)")
         return
-    if os.path.lexists(os.path.join(path, ".git")):
-        return  # another worktree; its own .gitignore and keep decide what it excludes
-    if os.path.isdir(path):
-        try:
-            descend = path_keep_below(rel, keep) or must_look_inside(path, names, resync)
-        except OSError:
-            descend = True  # something deeper is unreadable. Descend one level at a time and leave only the unreadable parts
-        try:
-            children = sorted(os.listdir(path)) if descend else []
-        except OSError as e:
-            # if we cannot look inside, it may hold something to protect, so do not exclude it
-            problems.append(f"{path}: not excluded, could not look inside: {e}")
-            unplanned.append(rel)
-            return
-        if descend:
-            for child in children:
-                plan(top, rel + "/" + child, keep, names, out, resync)
-            return
-    else:
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            return  # gone
-        except OSError as e:
-            problems.append(f"{path}: not excluded: {e}")
-            unplanned.append(rel)
-            return
-        if st.st_nlink > 1:
-            # hard link. The mark goes on the inode, so its other names (maybe a .env to keep) would be excluded too
-            notes.append(f"{path}: not excluded, it is a hard link ({st.st_nlink} names)")
-            return
-    out.append(rel)
+    out.append(rel)  # a symbolic link is marked itself, not followed
 
 
 def _batches(items, limit=128 * 1024):
@@ -384,10 +368,9 @@ def candidates(top, keep, resync=False):
     for e in collapsed:
         roots += [e] if not e.endswith("/") or e in direct else inside[e]
     roots = [r.rstrip("/") for r in roots]
-    names = [k.strip("/") for k in keep if "/" not in k.strip("/")]
     out = []
     for r in roots:
-        plan(top, r, keep, names, out, resync)
+        plan(top, r, keep, out, resync)
     return roots, out
 
 
@@ -409,15 +392,21 @@ def reconcile(top, rel, keep, want, actions):
         os.close(pfd)
 
 
-def _reconcile(top, pfd, name, rel, keep, want, actions):
+def _reconcile(top, pfd, name, rel, keep, want, actions, inside=False):
+    """inside: under a directory the plan excludes whole. Only stale marks are cleaned up there, which changes
+    nothing while that directory stays excluded, so what cannot be read there is skipped without a word."""
     path = os.path.join(top, rel)
+
+    def problem(msg):
+        if not inside:
+            problems.append(msg)
     try:
         st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
         is_marked = marked_checked(path)
     except FileNotFoundError:
         return  # gone
     except OSError as e:
-        problems.append(f"{path}: could not tell whether it is excluded: {e}")
+        problem(f"{path}: could not tell whether it is excluded: {e}")
         return
     if is_marked is None:
         return  # gone
@@ -425,9 +414,10 @@ def _reconcile(top, pfd, name, rel, keep, want, actions):
         if not is_marked:
             actions.append(("exclude", rel, None))
     elif is_marked and not _under(rel, unplanned):  # what plan could not see, it could not judge
-        if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1 and not covered(rel, keep):
+        if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1 and (inside or not covered(rel, keep, False)):
             # the mark is on the inode; another name of it, outside what git ignores, may have been excluded on purpose.
-            # (One that keep protects has its mark taken off anyway: what keep names must be backed up.)
+            # (One that keep protects has its mark taken off anyway: what keep names must be backed up. Inside an
+            # ignored directory keep protects nothing, so there it is only a stale mark and stays.)
             held.append((path, (st.st_dev, st.st_ino), st.st_nlink))
         else:
             actions.append(("include", rel, (st.st_dev, st.st_ino)))
@@ -437,18 +427,44 @@ def _reconcile(top, pfd, name, rel, keep, want, actions):
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
     except OSError as e:
         if not any(p.startswith(path + ":") for p in problems):  # plan may have reported it already
-            problems.append(f"{path}: could not look inside to bring its exclusions in line: {e}")
+            problem(f"{path}: could not look inside to bring its exclusions in line: {e}")
         return
     try:
         children = sorted(os.listdir(fd))
         if ".git" in children:
             return
         for child in children:
-            _reconcile(top, fd, child, rel + "/" + child, keep, want, actions)
+            _reconcile(top, fd, child, rel + "/" + child, keep, want, actions, inside or rel in want)
     except OSError as e:
-        problems.append(f"{path}: could not look inside to bring its exclusions in line: {e}")
+        problem(f"{path}: could not look inside to bring its exclusions in line: {e}")
     finally:
         os.close(fd)
+
+
+def ignored_by_another(top, tops, skipped):
+    """top is inside a place that another of tops ignores and does not keep: it is excluded with that place,
+    so --all leaves it alone. (In a kept place, such as a worktree under .claude/worktrees, it still excludes
+    what it ignores itself.) Only among tops: a repository at ~ that ignores * (dotfiles) must not silence
+    every repository under it. skipped: tops already left alone; what is inside them is left alone too."""
+    d = os.path.dirname(top)
+    while d not in tops:
+        if os.path.dirname(d) == d:
+            return False
+        d = os.path.dirname(d)
+    if d in skipped:
+        return True
+    parts = os.path.relpath(top, d).split("/")
+    prefixes = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+    try:
+        # ./ in front so that a name like :repo is not read as pathspec magic (check-ignore has no :(literal))
+        out = git("check-ignore", "-z", "--stdin", cwd=d, absent=(1,),
+                  input="".join("./" + p + "\0" for p in prefixes))
+        keep = read_keep(d)
+    except GitError:
+        return False
+    ignored = set(e[2:] if e.startswith("./") else e for e in (out or "").split("\0") if e)
+    unit = next((p for p in prefixes if p in ignored), None)  # what the parent excludes as a whole
+    return unit is not None and not covered(unit, keep, True)
 
 
 def run(top, dry_run, quiet, sync=True):
@@ -456,7 +472,7 @@ def run(top, dry_run, quiet, sync=True):
     sync: also take the mark off ignored paths the rules no longer exclude (after keep or .gitignore changed).
     Without it (from the hook) only what is not marked yet is looked at, which is quick."""
     try:
-        keep = lines(git("config", "--get-all", "tmexclude.keep", cwd=top, absent=(1,)))
+        keep = read_keep(top)
         ignored, todo = candidates(top, keep, resync=sync)
         if sync:
             want, actions = set(todo), []
@@ -645,7 +661,12 @@ def main(argv):
 
     if all_:
         tops, found_all = repos(d)
-        results = [run(t, dry_run, quiet, sync) for t in tops]
+        everyone, skipped, results = set(tops), set(), []
+        for t in sorted(tops):  # a repository before those inside it
+            if ignored_by_another(t, everyone, skipped):
+                skipped.add(t)
+            else:
+                results.append(run(t, dry_run, quiet, sync))
         return 0 if found_all and all(results) else 1
     try:
         top = toplevel(d)

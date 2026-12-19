@@ -22,8 +22,8 @@ cat > $GIT_CONFIG_GLOBAL <<'EOF'
 	keep = *.key
 	keep = *.tfstate
 	keep = *.tfvars
-	keep = .claude
-	keep = keepdir
+	keep = /.claude
+	keep = keepdir/
 	keep = apps/*/.env
 	keep = cfg/master.key
 	keep = [!R]*.md
@@ -34,37 +34,38 @@ git init -q || exit 1
 # This directory is itself inside a git repository. Make sure this is the top so nothing is committed to the outer one
 [[ $(git rev-parse --show-toplevel) == ${PWD:A} ]] || { print -u2 "not an isolated repository"; exit 1 }
 mkdir -p config node_modules/a .terraform/providers sub src .claude/worktrees/w keepdir/inner \
-  secretdir apps/api apps/web cfg vendor/other docs locked/inner deep hl
+  secretdir apps/api apps/web cfg vendor/other docs locked/inner deep hl nested/.claude notes
 printf '%s\n' node_modules/ .env .env.local config/master.key '*.tfstate' '*.tfvars' '*.log' .DS_Store .terraform/ \
-  sub/out.bin .claude/worktrees/ keepdir/ secretdir/ apps/ 'cfg/*' vendor/ docs/ locked/ deep/ hl/ repolink > .gitignore
+  sub/out.bin .claude/worktrees/ keepdir/ secretdir/ 'apps/*/*' 'cfg/*' vendor/ docs/ locked/ deep/ repolink nested/ \
+  'notes/*.md' > .gitignore
 for f in .env .env.local config/master.key terraform.tfstate prod.tfvars app.log .DS_Store \
   .terraform/terraform.tfstate .terraform/providers/p sub/out.bin node_modules/a/x src/a.log src/ok.txt \
   .claude/worktrees/w/f keepdir/inner/f secretdir/deploy.key secretdir/cache.bin \
   apps/api/.env apps/api/out.js apps/web/out.js cfg/master.key cfg/cache.bin vendor/other/x docs/notes.md\
-  locked/inner/x locked/y; do
+  locked/inner/x locked/y nested/.claude/f notes/a.md notes/README.md; do
   : > $f
 done
 ln -s /etc/hosts linked.log   # must not mark the symlink target (/etc/hosts)
 : > ro.log; chmod 444 ro.log  # mark it even though read-only, and restore the mode
 git init -q vendor/lib && : > vendor/lib/tracked && git -C vendor/lib add tracked  # another repository inside an ignored place
-chmod 000 locked/inner        # a directory we cannot look into may hold something to keep, so it is not excluded whole
-: > hl/.env.shared; ln hl/.env.shared hl/debug.log  # do not mark a hard link to a kept .env (they share the inode)
+chmod 000 locked/inner        # an ignored directory is excluded whole without looking inside
+: > hl/.env.shared; ln hl/.env.shared hl/debug.log  # do not mark an ignored hard link to a .env (they share the inode)
 ln -s vendor/lib repolink     # a symlink to another repository: mark the link itself
 (cd deep && for i in {1..12}; do d=$(printf 'd%.0s' {1..100}); mkdir $d && cd $d; done; : > leaf)  # deeper than PATH_MAX (1024)
 
 expect_excluded=(ro.log app.log src/a.log .DS_Store node_modules sub/out.bin linked.log
-  .terraform/providers secretdir/cache.bin apps/api/out.js apps/web/out.js cfg/cache.bin vendor/other locked/y
-  deep repolink)
+  apps/api/out.js apps/web/out.js cfg/cache.bin locked deep repolink
+  .terraform secretdir docs                # as in git, keep cannot bring back what is inside an ignored directory
+  vendor                                   # ... nor another repository inside it
+  nested                                   # keep /.claude is anchored at the top: nested/.claude is not protected
+  notes/README.md)                         # notes/*.md is ignored, and [!R]*.md does not keep README.md
 expect_included=(.env .env.local config config/master.key terraform.tfstate prod.tfvars sub src src/ok.txt
-  .claude/worktrees keepdir
-  .terraform .terraform/terraform.tfstate  # even in a directly ignored directory, keep matches inside stay
-  secretdir secretdir/deploy.key
-  apps apps/api apps/api/.env apps/web     # apps/api and apps/web may hold apps/*/.env, so they are not excluded whole
+  .claude/worktrees                        # inside the kept .claude
+  keepdir                                  # keepdir/ keeps a directory
+  apps apps/api apps/api/.env apps/web     # apps/*/* ignores apps/api/.env itself, and apps/*/.env keeps it
   cfg cfg/master.key                       # despite cfg/*, cfg/master.key in keep stays (cache.bin next to it is excluded)
-  vendor vendor/lib vendor/lib/tracked     # another repository is not excluded by the parent's .gitignore
-  docs docs/notes.md                       # even in directly ignored docs/, notes.md matching keep [!R]*.md stays
-  locked locked/inner
-  hl hl/.env.shared hl/debug.log)
+  hl hl/.env.shared hl/debug.log
+  notes notes/a.md)
 
 fails=0
 check() {
@@ -95,6 +96,20 @@ cmp -s <(xattr -px com.apple.metadata:com_apple_backup_excludeItem ref) \
        <(xattr -px com.apple.metadata:com_apple_backup_excludeItem app.log) || { print "NG: value differs from tmutil"; ((fails++)) }
 print -- "--- a second run does nothing"
 out=$(git tmexclude); [[ -z $out ]] || { print "NG: second run did: $out"; ((fails++)) }
+print -- "--- --all leaves a repository inside an ignored place to the one ignoring it"
+chmod 755 locked/inner  # so that find can search everything and --all can succeed
+: > vendor/lib/x.log; print '*.log' > vendor/lib/.gitignore
+git init -q vendor/lib/sub && : > vendor/lib/sub/y.log  # inside a skipped one, even if lib does not ignore it
+mkdir -p ':repo' && print ':repo/' >> .gitignore && git init -q ':repo/lib' && : > ':repo/lib/z.log'  # not pathspec magic
+git tmexclude -q 2>/dev/null  # :repo itself, new in .gitignore
+out=$(git tmexclude --all $T/r -n 2>/dev/null) || { print "NG: --all failed"; ((fails++)) }
+[[ -z $out ]] || { print "NG: --all planned: $out"; ((fails++)) }
+[[ -n $(git -C vendor/lib tmexclude -n 2>/dev/null) ]] || { print "NG: run in vendor/lib itself planned nothing"; ((fails++)) }
+git init -q .claude/worktrees/w && print '*.bin' > .claude/worktrees/w/.gitignore && : > .claude/worktrees/w/o.bin
+out=$(git tmexclude --all $T/r -n 2>/dev/null) || { print "NG: --all failed"; ((fails++)) }
+[[ ${out//$T\/r\//} == "exclude .claude/worktrees/w/o.bin" ]] || { print "NG: a worktree in kept .claude was left alone: $out"; ((fails++)) }
+rm -rf .claude/worktrees/w/.git
+chmod 000 locked/inner
 print -- "--- inherited git environment variables have no effect"
 out=$(GIT_INDEX_FILE=$T/no-index GIT_LITERAL_PATHSPECS=1 GIT_CONFIG=/dev/null git tmexclude -n 2>/dev/null)
 [[ -z $out ]] || { print "NG: inherited git variables changed the plan: $out"; ((fails++)) }
@@ -142,7 +157,6 @@ excluded() { [[ -n $(xattr -s -p com.apple.metadata:com_apple_backup_excludeItem
 : > tracked.bin && git add tracked.bin && tmutil addexclusion tracked.bin  # set by hand on a tracked file
 ln tracked.bin tracked-link.log         # an ignored name for that same inode: the run must not take the mark off
 tmutil addexclusion config              # by hand, on a directory git lists only because master.key in it is ignored
-tmutil addexclusion hl/debug.log        # a hard link to a kept .env: the mark comes off (through .env.shared)
 : > new.log                                                               # ignored, not marked yet
 git config tmexclude.keep app.log --add
 git config tmexclude.keep node_modules/a/x --add
@@ -152,28 +166,28 @@ excluded app.log || { print "NG: the hook's run took an exclusion off"; ((fails+
 excluded new.log || { print "NG: the hook's run did not exclude new.log"; ((fails++)) }
 tmutil removeexclusion new.log
 out=$(git tmexclude -n | sed "s|$T/r/||" | sort)
-# node_modules was excluded whole; now it holds a kept path, so it is included and split (x is all it has)
-exp=$(printf '%s\n' 'exclude new.log' 'include app.log' 'include hl/.env.shared' 'include node_modules' 'include sub/out.bin' | sort)
+# node_modules/a/x is inside the ignored node_modules, so that keep changes nothing
+exp=$(printf '%s\n' 'exclude new.log' 'include app.log' 'include sub/out.bin' | sort)
 [[ $out == $exp ]] || { print "NG: -n planned:\n$out"; ((fails++)) }
 excluded app.log || { print "NG: -n changed something"; ((fails++)) }
 git tmexclude -q
-for f in app.log sub/out.bin node_modules node_modules/a node_modules/a/x; do
+for f in app.log sub/out.bin; do
   excluded $f && { print "NG: the run left $f excluded"; ((fails++)) }
 done
+excluded node_modules || { print "NG: a keep inside node_modules took its exclusion off"; ((fails++)) }
 excluded new.log || { print "NG: the run did not exclude new.log"; ((fails++)) }
 excluded tracked.bin || { print "NG: the run removed an exclusion set by hand on a tracked file"; ((fails++)) }
 excluded config || { print "NG: the run removed an exclusion set by hand on a directory git does not ignore"; ((fails++)) }
-excluded hl/.env.shared && { print "NG: the run left a kept .env excluded through its hard link"; ((fails++)) }
 excluded src/a.log || { print "NG: the run removed an exclusion the rules still want"; ((fails++)) }
 out=$(git tmexclude); [[ -z $out ]] || { print "NG: second run did: $out"; ((fails++)) }
-print -- "--- a directory split by keep, then excluded whole when keep goes"
-mkdir bld && : > bld/k && : > bld/out && print bld/ >> .gitignore
+print -- "--- contents excluded one by one, then the directory excluded whole when .gitignore names it"
+mkdir bld && : > bld/k && : > bld/out && print 'bld/*' >> .gitignore
 git config tmexclude.keep bld/k --add
 git tmexclude -q 2>/dev/null
-excluded bld/out && ! excluded bld || { print "NG: bld was not split around bld/k"; ((fails++)) }
-git config --unset tmexclude.keep '^bld/k$'
+excluded bld/out && ! excluded bld && ! excluded bld/k || { print "NG: bld/* did not exclude bld/out alone"; ((fails++)) }
+sed -i '' 's|^bld/\*$|bld/|' .gitignore
 out=$(git tmexclude -n 2>/dev/null | sed "s|$T/r/||" | sort)
-[[ $out == $'exclude bld\ninclude bld/out' ]] || { print "NG: after keep went, planned:\n$out"; ((fails++)) }
+[[ $out == $'exclude bld\ninclude bld/out' ]] || { print "NG: after bld/ was ignored, planned:\n$out"; ((fails++)) }
 git tmexclude -q 2>/dev/null
 excluded bld && ! excluded bld/out || { print "NG: bld/out kept its own exclusion inside excluded bld"; ((fails++)) }
 print -- "--- keep on a tree deeper than the path limit"
@@ -181,6 +195,12 @@ git config tmexclude.keep deep --add
 err=$(git tmexclude -q 2>&1 >/dev/null | grep deep)
 [[ -z $err ]] || { print "NG: deep tree: $err"; ((fails++)) }
 excluded deep && { print "NG: kept deep stayed excluded"; ((fails++)) }
+print -- "--- keep ignores case where git does (core.ignoreCase)"
+if [[ $(git config --type=bool core.ignoreCase) == true ]]; then
+  git config tmexclude.keep NEW.LOG --add
+  git tmexclude -q 2>/dev/null
+  excluded new.log && { print "NG: keep NEW.LOG did not keep new.log"; ((fails++)) }
+fi
 
 chmod 755 $T/r/locked/inner; cd / && rm -r $T
 (( fails )) && { print "$fails failures"; exit 1 }

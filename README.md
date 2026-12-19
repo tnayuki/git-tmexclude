@@ -98,24 +98,36 @@ you add there later is still backed up, and a key inside it is still protected b
 
 ## What stays backed up: `tmexclude.keep`
 
-Each `keep` is a glob, matched one path component at a time (`*` does not cross a `/`):
+A `keep` is a negated `.gitignore` line: think of it as `!pattern` added after your `.gitignore`.
+It is written the same way — `.env*` or `*.key` match at any depth, `/.claude` or `apps/*/.env`
+(with a `/`) from the top of the repository, `**` spans directories, a trailing `/` matches
+directories only — and it protects what it matches and everything inside it.
 
-- a name (`.env*`, `*.key`, `.claude`) protects anything with that name, wherever it is, and
-  everything inside it
-- a path (`.claude/worktrees`, `apps/*/.env`) protects that path and everything inside it
+It also works the way git does: git cannot re-include a file whose parent directory is excluded,
+and `keep` cannot bring back something inside a directory `.gitignore` ignores as a whole. It is
+checked against what `.gitignore` matches — a `node_modules`, a `build/`, an ignored `.env` or
+`config/master.key` — and those are excluded or kept as they are. So a test key or a `.vscode`
+inside a package in `node_modules` does not stop `node_modules` from being excluded whole, and
+neither does a `terraform.tfstate` inside an ignored `.terraform/`. To keep a file inside an ignored
+directory, ignore the contents instead of the directory (`.terraform/*` rather than `.terraform/`,
+so each entry is matched on its own), or keep the whole directory. If the directory is already
+excluded, take that off by hand once (`tmutil removeexclusion .terraform`): it is no longer what
+`.gitignore` matches, so `git tmexclude` does not touch it.
 
-A directory that holds something `keep` protects — or could, like `apps/web` under `apps/*/.env` —
-is never excluded as a whole, even when `.gitignore` names it: `git tmexclude` goes inside and
-excludes everything else. The same goes for a directory holding another repository (a `.git`
-inside), and for one it cannot read all the way down. It walks with directory file descriptors, so a
-tree nested past the 1024-byte path limit can still be inspected — and excluded.
+There is no other exception. Another repository inside an ignored directory — a package checked out
+by SwiftPM under `.build`, one fetched from git into `node_modules` — is excluded with it, as git
+ignores it with it, and `--all` leaves such a repository alone. If it holds work of its own, the
+same choice applies as for a file: keep the ignored directory, or ignore its contents (`vendor/*`
+rather than `vendor/`) and keep the repository by its path (`vendor/lib`). In a kept place it is a repository like any other: a worktree under a kept
+`.claude/worktrees` excludes what its own `.gitignore` ignores, judged by its own `keep` from its
+own top.
 
 A file with more than one hard link is left alone: the exclusion belongs to the file, not the name,
-so marking an ignored `debug.log` would also exclude a `.env` it is linked to. A `.terraform/` loses its `providers/`, and its `terraform.tfstate`
-stays. It looks inside a directory only the first time it meets it; once excluded, it is not
-walked again.
+so marking an ignored `debug.log` would also exclude a `.env` it is linked to. The hook looks
+inside a directory only the first time it meets it; once excluded, it is not walked again (run by
+hand, `git tmexclude` looks again).
 
-Whether a file matters is judged by its name alone. Something irreplaceable with an ordinary name —
+Whether a file matters is judged by its path alone. Something irreplaceable with an ordinary name —
 a `logs/` of experiment results, a `renders/` of finished videos — is excluded unless you name it.
 Run `git tmexclude -n` first and read the list.
 
@@ -143,9 +155,10 @@ git tmexclude --all
 
 Run by hand, `git tmexclude` makes the plan from the rules alone, as if nothing were excluded yet,
 and brings what git ignores in line with it: it excludes what the plan names and takes the exclusion
-off everything else git ignores — a file `keep` now protects, or a directory excluded whole that now
-holds one (it is then split, as above), or a file inside a directory that is now excluded whole. It
-looks inside directories it has already excluded, so it is slower than the hook.
+off everything else git ignores — something `keep` now protects, or a file inside a directory that is
+now excluded whole (so the exclusion does not stay with the file if it is moved out). It looks inside
+directories it has already excluded, so it is slower than the hook. It walks with directory file
+descriptors, so a tree nested past the 1024-byte path limit is no obstacle.
 
 It never touches a path git does not ignore, so an exclusion you set by hand with `tmutil` on a
 tracked file stays — with one exception: a hard link. The exclusion belongs to the file, not the name, so
